@@ -6,7 +6,11 @@ export type MarketCandle = {
 };
 
 export type StructureDirection = "bullish" | "bearish";
-export type BosEvent = { direction: StructureDirection; time: number };
+export type BosEvent = {
+  direction: StructureDirection;
+  time: number;
+  level: number;
+};
 
 type Swing = {
   index: number;
@@ -224,7 +228,11 @@ export function analyzeMarketStructure(
 
       if (isBreak && target) {
         if (index >= minimumIndex) {
-          events.push({ direction: trend, time: current.start });
+          events.push({
+            direction: trend,
+            time: current.start,
+            level: target.price,
+          });
         }
         lastBosIndex = index;
         lastBosLevel = target.price;

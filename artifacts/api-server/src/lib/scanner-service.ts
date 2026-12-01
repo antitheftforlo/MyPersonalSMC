@@ -2,6 +2,11 @@ import { desc, eq } from "drizzle-orm";
 import { db, scannerSettingsTable, scannerSignalsTable } from "@workspace/db";
 import sharp from "sharp";
 import { logger } from "./logger";
+import {
+  bybitResponseTime,
+  parseBybitKlines,
+  type BybitCandle,
+} from "./bybit-market-data";
 import { analyzeMarketStructure } from "./market-structure";
 
 const BYBIT_BASE_URL = "https://api.bybit.com";
@@ -25,14 +30,7 @@ type ScannerConfig = {
   updatedAt: Date;
 };
 
-type Candle = {
-  start: number;
-  open: number;
-  high: number;
-  low: number;
-  close: number;
-  volume: number;
-};
+type Candle = BybitCandle;
 type BybitTicker = {
   symbol: string;
   lastPrice: string;
@@ -150,6 +148,13 @@ export async function listSignals(limit: number) {
     .limit(limit);
 }
 
+export async function clearSignalHistory() {
+  const deleted = await db
+    .delete(scannerSignalsTable)
+    .returning({ id: scannerSignalsTable.id });
+  return deleted.length;
+}
+
 function decodeBybitResult<T>(value: unknown): T {
   if (!value || typeof value !== "object") {
     throw new Error("Bybit returned an invalid response");
@@ -176,34 +181,17 @@ async function fetchCandidate(
 
   const payload = await fetchJson<unknown>(url.toString());
   const result = decodeBybitResult<{ list?: string[][] }>(payload);
-  const rawCandles = result.list ?? [];
-  // Bybit returns the active candle first. Exclude it and restore chronological order.
-  const candles: Candle[] = rawCandles
-    .slice(1)
-    .reverse()
-    .map((row) => ({
-      start: Number(row[0]),
-      open: Number(row[1]),
-      high: Number(row[2]),
-      low: Number(row[3]),
-      close: Number(row[4]),
-      volume: Number(row[5]),
-    }))
-    .filter(
-      (candle) =>
-        Number.isFinite(candle.start) &&
-        Number.isFinite(candle.open) &&
-        Number.isFinite(candle.high) &&
-        Number.isFinite(candle.low) &&
-        Number.isFinite(candle.close) &&
-        Number.isFinite(candle.volume),
-    );
-  if (candles.length < SWING_RADIUS * 2 + 6) return null;
+  const { chartCandles, closedCandles } = parseBybitKlines(
+    result.list ?? [],
+    config.timeframe,
+    bybitResponseTime(payload),
+  );
+  if (closedCandles.length < SWING_RADIUS * 2 + 6) return null;
 
   const changePct = Number(ticker.price24hPcnt) * 100;
   const turnover = Number(ticker.turnover24h);
   const price = Number(ticker.lastPrice);
-  const structure = analyzeMarketStructure(candles, config.lookbackBars);
+  const structure = analyzeMarketStructure(closedCandles, config.lookbackBars);
   const bullish = structure.events.filter(
     (event) => event.direction === "bullish",
   );
@@ -232,7 +220,74 @@ async function fetchCandidate(
     priceChangePct: changePct,
     turnover24h: turnover,
     lastBosAt: new Date(matching[matching.length - 1].time),
-    candles: candles.slice(-120),
+    lastBosPrice: matching[matching.length - 1].level,
+    candles: chartCandles.slice(-120),
+  };
+}
+
+type ChartSnapshot = {
+  candles: Candle[];
+  price: number;
+  priceChangePct: number;
+  turnover24h: number;
+  priceAsOf: number;
+  candlesAsOf: number;
+};
+
+async function fetchLatestChartSnapshot(
+  symbol: string,
+  timeframe: string,
+): Promise<ChartSnapshot> {
+  const tickerUrl = new URL(`${BYBIT_BASE_URL}/v5/market/tickers`);
+  tickerUrl.searchParams.set("category", "linear");
+  tickerUrl.searchParams.set("symbol", symbol);
+
+  const klineUrl = new URL(`${BYBIT_BASE_URL}/v5/market/kline`);
+  klineUrl.searchParams.set("category", "linear");
+  klineUrl.searchParams.set("symbol", symbol);
+  klineUrl.searchParams.set("interval", timeframe);
+  klineUrl.searchParams.set("limit", "120");
+
+  const [tickerPayload, klinePayload] = await Promise.all([
+    fetchJson<unknown>(tickerUrl.toString()),
+    fetchJson<unknown>(klineUrl.toString()),
+  ]);
+  const tickerResult = decodeBybitResult<{ list?: BybitTicker[] }>(tickerPayload);
+  const ticker = tickerResult.list?.find((item) => item.symbol === symbol);
+  if (!ticker) {
+    throw new Error(`Bybit returned no live ticker for ${symbol}`);
+  }
+
+  const price = Number(ticker.lastPrice);
+  const priceChangePct = Number(ticker.price24hPcnt) * 100;
+  const turnover24h = Number(ticker.turnover24h);
+  if (
+    !Number.isFinite(price) ||
+    price <= 0 ||
+    !Number.isFinite(priceChangePct) ||
+    !Number.isFinite(turnover24h)
+  ) {
+    throw new Error(`Bybit returned invalid live ticker values for ${symbol}`);
+  }
+
+  const klineResult = decodeBybitResult<{ list?: string[][] }>(klinePayload);
+  const candlesAsOf = bybitResponseTime(klinePayload);
+  const { chartCandles } = parseBybitKlines(
+    klineResult.list ?? [],
+    timeframe,
+    candlesAsOf,
+  );
+  if (chartCandles.length === 0) {
+    throw new Error(`Bybit returned no chart candles for ${symbol}`);
+  }
+
+  return {
+    candles: chartCandles.slice(-120),
+    price,
+    priceChangePct,
+    turnover24h,
+    priceAsOf: bybitResponseTime(tickerPayload),
+    candlesAsOf,
   };
 }
 
@@ -309,14 +364,21 @@ export async function testTelegram() {
   return { sent: true, message: "Test message sent to your Telegram chat." };
 }
 
+function formatUtcTimestamp(value: Date | number) {
+  return new Date(value).toISOString().replace("T", " ").slice(0, 19);
+}
+
 function formatAlert(signal: {
   symbol: string;
   direction: Direction;
   timeframe: string;
   bosCount: number;
+  lastBosAt: Date;
+  lastBosPrice: number;
   price: number;
   priceChangePct: number;
   turnover24h: number;
+  priceAsOf: number;
 }) {
   const side = signal.direction === "bullish" ? "Bullish" : "Bearish";
   const bybitUrl = `https://www.bybit.com/trade/usdt/${encodeURIComponent(signal.symbol)}`;
@@ -324,8 +386,9 @@ function formatAlert(signal: {
   return [
     `${side} SMC setup: ${signal.symbol}.P`,
     `Confirmed BOS: ${signal.bosCount} on ${signal.timeframe}m`,
+    `Latest BOS level: ${signal.lastBosPrice} · candle ${formatUtcTimestamp(signal.lastBosAt)} UTC`,
     `24h move: ${signal.priceChangePct.toFixed(2)}%`,
-    `Price: ${signal.price}`,
+    `Live Bybit last price: ${signal.price} as of ${formatUtcTimestamp(signal.priceAsOf)} UTC (not an entry price)`,
     `24h turnover: $${Math.round(signal.turnover24h).toLocaleString("en-US")}`,
     `Bybit USDT perpetual: ${bybitUrl}`,
     `TradingView chart: ${tradingViewUrl}`,
@@ -337,8 +400,12 @@ function renderChartSvg(
     symbol: string;
     direction: Direction;
     timeframe: string;
+    lastBosAt: Date;
+    lastBosPrice: number;
     price: number;
     priceChangePct: number;
+    priceAsOf: number;
+    candlesAsOf: number;
   },
   candles: Candle[],
 ) {
@@ -352,8 +419,16 @@ function renderChartSvg(
   const volumeBottom = 990;
   const plotWidth = plotRight - plotLeft;
   const plotHeight = plotBottom - plotTop;
-  const lowest = Math.min(...candles.map((candle) => candle.low));
-  const highest = Math.max(...candles.map((candle) => candle.high));
+  const lowest = Math.min(
+    signal.price,
+    signal.lastBosPrice,
+    ...candles.map((candle) => candle.low),
+  );
+  const highest = Math.max(
+    signal.price,
+    signal.lastBosPrice,
+    ...candles.map((candle) => candle.high),
+  );
   const padding = Math.max((highest - lowest) * 0.08, highest * 0.0005);
   const minPrice = lowest - padding;
   const maxPrice = highest + padding;
@@ -382,12 +457,18 @@ function renderChartSvg(
       ((volumeBottom - volumeTop) * candle.volume) / maxVolume;
     return `<line x1="${center}" y1="${y(candle.high)}" x2="${center}" y2="${y(candle.low)}" stroke="${color}" stroke-width="2"/><rect x="${center - bodyWidth / 2}" y="${bodyTop}" width="${bodyWidth}" height="${bodyHeight}" fill="${color}"/><rect x="${center - bodyWidth / 2}" y="${volumeBottom - volumeHeight}" width="${bodyWidth}" height="${volumeHeight}" fill="${color}" opacity="0.28"/>`;
   }).join("");
-  const latest = candles[candles.length - 1];
-  const lastPriceY = y(latest.close);
+  const lastPriceY = y(signal.price);
+  const lastBosY = y(signal.lastBosPrice);
   const symbol = `${signal.symbol}.P`;
   const directionColor = signal.direction === "bullish" ? up : down;
   const tvUrl = `https://www.tradingview.com/chart/?symbol=${encodeURIComponent(`BYBIT:${symbol}`)}`;
-  const formattedTime = new Date(latest.start).toISOString().replace("T", " ").slice(0, 16);
+  const bosTime = formatUtcTimestamp(signal.lastBosAt);
+  const priceTime = formatUtcTimestamp(signal.priceAsOf);
+  const candlesTime = formatUtcTimestamp(signal.candlesAsOf);
+  const bosLabelY =
+    Math.abs(lastBosY - lastPriceY) < 28
+      ? Math.min(plotBottom - 12, lastBosY + 25)
+      : Math.max(plotTop + 18, lastBosY - 8);
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
     <rect width="100%" height="100%" fill="#fbfbfc"/>
@@ -399,12 +480,15 @@ function renderChartSvg(
     <rect x="${plotLeft}" y="${plotTop}" width="${plotWidth}" height="${plotBottom - plotTop}" fill="#ffffff"/>
     <rect x="${plotLeft}" y="${volumeTop}" width="${plotWidth}" height="${volumeBottom - volumeTop}" fill="#ffffff"/>
     ${grid}${verticalGrid}${candleMarks}
+    <line x1="${plotLeft}" y1="${lastBosY}" x2="${plotRight}" y2="${lastBosY}" stroke="#7c3aed" stroke-width="1.5" stroke-dasharray="4 6"/>
+    <text x="${plotLeft + 12}" y="${bosLabelY}" fill="#6d28d9" font-size="14" font-weight="700" font-family="Arial, sans-serif">LAST BOS LEVEL ${signal.lastBosPrice}</text>
     <line x1="${plotLeft}" y1="${lastPriceY}" x2="${plotRight}" y2="${lastPriceY}" stroke="${up}" stroke-width="1.5" stroke-dasharray="7 6"/>
+    <text x="${plotRight - 12}" y="${Math.max(plotTop + 18, lastPriceY - 8)}" fill="${up}" text-anchor="end" font-size="14" font-weight="700" font-family="Arial, sans-serif">LIVE LAST PRICE</text>
     <rect x="1750" y="${lastPriceY - 16}" width="118" height="32" rx="5" fill="${up}"/>
     <text x="1809" y="${lastPriceY + 6}" fill="#ffffff" text-anchor="middle" font-size="15" font-weight="700" font-family="Arial, sans-serif">${signal.price}</text>
-    <text x="${plotLeft}" y="1030" fill="#777e87" font-size="15" font-family="Arial, sans-serif">${formattedTime} UTC · Data: Bybit</text>
+    <text x="${plotLeft}" y="1030" fill="#777e87" font-size="15" font-family="Arial, sans-serif">Last BOS candle ${bosTime} UTC · candles as of ${candlesTime} UTC · live quote ${priceTime} UTC · Bybit</text>
     <a href="${tvUrl}"><text x="1760" y="1030" fill="#1673e6" font-size="15" font-family="Arial, sans-serif">Open on TradingView</text></a>
-    <text x="${plotLeft}" y="138" fill="#777e87" font-size="14" font-family="Arial, sans-serif">Up candles: green · Down candles: black · Confirmed structure breaks: ${signal.direction}</text>
+    <text x="${plotLeft}" y="138" fill="#777e87" font-size="14" font-family="Arial, sans-serif">Up candles: green · Down candles: black · Live price is a snapshot, not an entry · Last BOS level: ${signal.lastBosPrice}</text>
   </svg>`;
 }
 
@@ -415,9 +499,13 @@ async function sendTelegramChart(
     direction: Direction;
     timeframe: string;
     bosCount: number;
+    lastBosAt: Date;
+    lastBosPrice: number;
     price: number;
     priceChangePct: number;
     turnover24h: number;
+    priceAsOf: number;
+    candlesAsOf: number;
     candles: Candle[];
   },
 ) {
@@ -530,7 +618,7 @@ export async function runScan() {
 
     const insertedSignals = [];
     for (const candidate of candidates) {
-      const { candles, ...signalValues } = candidate;
+      const { candles, lastBosPrice, ...signalValues } = candidate;
       const [inserted] = await db
         .insert(scannerSignalsTable)
         .values(signalValues)
@@ -541,13 +629,23 @@ export async function runScan() {
       let saved = inserted;
       if (config.chatId && config.alertsEnabled && process.env.TELEGRAM_BOT_TOKEN) {
         try {
-          await sendTelegramChart(
-            config.chatId,
-            { ...signalValues, candles },
+          const snapshot = await fetchLatestChartSnapshot(
+            candidate.symbol,
+            candidate.timeframe,
           );
+          await sendTelegramChart(config.chatId, {
+            ...signalValues,
+            ...snapshot,
+            lastBosPrice,
+          });
           const [updated] = await db
             .update(scannerSignalsTable)
-            .set({ alertSent: true })
+            .set({
+              alertSent: true,
+              price: snapshot.price,
+              priceChangePct: snapshot.priceChangePct,
+              turnover24h: snapshot.turnover24h,
+            })
             .where(eq(scannerSignalsTable.id, inserted.id))
             .returning();
           saved = updated ?? inserted;

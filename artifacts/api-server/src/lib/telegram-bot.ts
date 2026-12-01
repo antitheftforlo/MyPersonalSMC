@@ -1,5 +1,6 @@
 import { logger } from "./logger";
 import {
+  clearSignalHistory,
   connectTelegramChat,
   getScannerConfig,
   getScannerStatus,
@@ -86,6 +87,7 @@ function mainKeyboard(config: Awaited<ReturnType<typeof getScannerConfig>>): Tel
         },
       ],
       [{ text: "Test Telegram", callback_data: "telegram:test" }],
+      [{ text: "Clear signal history", callback_data: "history:prompt" }],
     ],
   };
 }
@@ -196,6 +198,25 @@ async function sendSettings(chatId: string) {
   );
 }
 
+async function confirmClearSignalHistory(chatId: string) {
+  await sendTelegramMessage(
+    chatId,
+    [
+      "Delete all saved scanner signal history?",
+      "Scanner settings and your linked Telegram chat will stay unchanged.",
+      "A signal that still qualifies may alert again on a later scan.",
+    ].join("\n"),
+    {
+      inline_keyboard: [
+        [
+          { text: "Yes, clear history", callback_data: "history:clear" },
+          { text: "Cancel", callback_data: "history:cancel" },
+        ],
+      ],
+    },
+  );
+}
+
 async function executeScan(chatId: string) {
   await sendTelegramMessage(chatId, "Starting a Bybit perpetual-market scan…");
   try {
@@ -235,6 +256,7 @@ function commandHelp() {
     "/set interval 300 — seconds between scans, 60–3600",
     "/mute and /unmute — control alert delivery",
     "/test — send a Telegram test message",
+    "/clearhistory — delete saved signal history",
   ].join("\n");
 }
 
@@ -307,6 +329,9 @@ async function handleCommand(chatId: string, text: string) {
     case "/settings":
       await sendSettings(chatId);
       break;
+    case "/clearhistory":
+      await confirmClearSignalHistory(chatId);
+      break;
     case "/scan":
       await executeScan(chatId);
       break;
@@ -363,6 +388,36 @@ async function handleCallback(callback: TelegramCallback) {
     return sendTelegramMessage(id, await statusMessage(), mainKeyboard(config));
   }
   if (action === "menu" && key === "settings") return sendSettings(id);
+  if (action === "history" && key === "prompt") {
+    return confirmClearSignalHistory(id);
+  }
+  if (action === "history" && key === "cancel") {
+    return sendTelegramMessage(
+      id,
+      "No signal history was deleted.",
+      mainKeyboard(await getScannerConfig()),
+    );
+  }
+  if (action === "history" && key === "clear") {
+    try {
+      const deletedCount = await clearSignalHistory();
+      return sendTelegramMessage(
+        id,
+        `Cleared ${deletedCount} saved signal${deletedCount === 1 ? "" : "s"}. Scanner settings and your linked chat are unchanged.`,
+        mainKeyboard(await getScannerConfig()),
+      );
+    } catch (error) {
+      logger.error(
+        { error: error instanceof Error ? error.message : "Unknown error" },
+        "Could not clear scanner signal history",
+      );
+      return sendTelegramMessage(
+        id,
+        "Could not clear signal history. Your saved data was not confirmed as deleted.",
+        mainKeyboard(await getScannerConfig()),
+      );
+    }
+  }
   if (action === "scanner" && key === "start") {
     await startScanner();
     return sendTelegramMessage(id, "Scheduled scanning started.", mainKeyboard(await getScannerConfig()));
@@ -449,6 +504,15 @@ export function startTelegramBot() {
     logger.warn("TELEGRAM_BOT_TOKEN is missing; Telegram controls are disabled");
     return;
   }
+  if (
+    process.env.NODE_ENV === "development" &&
+    process.env.TELEGRAM_POLLING_ENABLED !== "true"
+  ) {
+    logger.info(
+      "Telegram polling is disabled in development to avoid conflicting with the deployed bot",
+    );
+    return;
+  }
   isPolling = true;
   logger.info("Telegram bot polling started");
   void (async () => {
@@ -463,6 +527,7 @@ export function startTelegramBot() {
           { command: "startscan", description: "Start scheduled scans" },
           { command: "pause", description: "Pause scheduled scans" },
           { command: "settings", description: "Change scanner filters" },
+          { command: "clearhistory", description: "Delete saved signal history" },
           { command: "set", description: "Set a filter or scan interval" },
           { command: "mute", description: "Mute signal alerts" },
           { command: "unmute", description: "Enable signal alerts" },

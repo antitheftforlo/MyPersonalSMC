@@ -1,5 +1,6 @@
 import app from "./app";
 import { logger } from "./lib/logger";
+import { restoreScanner } from "./lib/scanner-service";
 
 const rawPort = process.env["PORT"];
 
@@ -14,6 +15,10 @@ const port = Number(rawPort);
 if (Number.isNaN(port) || port <= 0) {
   throw new Error(`Invalid PORT value: "${rawPort}"`);
 }
+
+void restoreScanner().catch((error: unknown) => {
+  logger.error({ error: String(error) }, "Could not restore scanner state");
+});
 
 app.listen(port, (err) => {
   if (err) {

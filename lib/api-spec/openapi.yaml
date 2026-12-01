@@ -10,6 +10,8 @@ servers:
 tags:
   - name: health
     description: Health operations
+  - name: scanner
+    description: Bybit market scanner and Telegram alerts
 paths:
   /healthz:
     get:
@@ -24,6 +26,118 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthStatus"
+  /scanner/config:
+    get:
+      operationId: getScannerConfig
+      tags: [scanner]
+      summary: Get scanner settings
+      responses:
+        "200":
+          description: Current scanner settings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScannerConfig"
+    put:
+      operationId: updateScannerConfig
+      tags: [scanner]
+      summary: Update scanner settings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ScannerConfigInput"
+      responses:
+        "200":
+          description: Saved scanner settings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScannerConfig"
+  /scanner/status:
+    get:
+      operationId: getScannerStatus
+      tags: [scanner]
+      summary: Get scanner status and summary
+      responses:
+        "200":
+          description: Scanner runtime status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScannerStatus"
+  /scanner/signals:
+    get:
+      operationId: getScannerSignals
+      tags: [scanner]
+      summary: List recent scanner signals
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 30
+      responses:
+        "200":
+          description: Recent signal history
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ScannerSignal"
+  /scanner/scan:
+    post:
+      operationId: runScannerScan
+      tags: [scanner]
+      summary: Scan Bybit markets once
+      responses:
+        "200":
+          description: Completed scan
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScanResult"
+  /scanner/start:
+    post:
+      operationId: startScanner
+      tags: [scanner]
+      summary: Start scheduled scanning
+      responses:
+        "200":
+          description: Scanner started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScannerStatus"
+  /scanner/stop:
+    post:
+      operationId: stopScanner
+      tags: [scanner]
+      summary: Stop scheduled scanning
+      responses:
+        "200":
+          description: Scanner stopped
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScannerStatus"
+  /scanner/telegram-test:
+    post:
+      operationId: testTelegram
+      tags: [scanner]
+      summary: Send a Telegram connection test
+      responses:
+        "200":
+          description: Telegram test result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TelegramTestResult"
 components:
   schemas:
     HealthStatus:
@@ -33,4 +147,159 @@ components:
           type: string
       required:
         - status
+    ScannerConfig:
+      type: object
+      properties:
+        chatId:
+          type: ["string", "null"]
+        timeframe:
+          type: string
+          enum: ["5", "15", "30", "60", "240"]
+        minTurnover24h:
+          type: number
+        minPriceChangePct:
+          type: number
+        lookbackBars:
+          type: integer
+        scanIntervalSeconds:
+          type: integer
+        enabled:
+          type: boolean
+        telegramConfigured:
+          type: boolean
+      required:
+        - chatId
+        - timeframe
+        - minTurnover24h
+        - minPriceChangePct
+        - lookbackBars
+        - scanIntervalSeconds
+        - enabled
+        - telegramConfigured
+    ScannerConfigInput:
+      type: object
+      properties:
+        chatId:
+          type: ["string", "null"]
+        timeframe:
+          type: string
+          enum: ["5", "15", "30", "60", "240"]
+        minTurnover24h:
+          type: number
+          minimum: 0
+        minPriceChangePct:
+          type: number
+          minimum: 0
+          maximum: 100
+        lookbackBars:
+          type: integer
+          minimum: 30
+          maximum: 200
+        scanIntervalSeconds:
+          type: integer
+          minimum: 60
+          maximum: 3600
+      required:
+        - chatId
+        - timeframe
+        - minTurnover24h
+        - minPriceChangePct
+        - lookbackBars
+        - scanIntervalSeconds
+    ScannerSignal:
+      type: object
+      properties:
+        id:
+          type: integer
+        symbol:
+          type: string
+        direction:
+          type: string
+          enum: [bullish, bearish]
+        timeframe:
+          type: string
+        bosCount:
+          type: integer
+        price:
+          type: number
+        priceChangePct:
+          type: number
+        turnover24h:
+          type: number
+        lastBosAt:
+          type: string
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+        alertSent:
+          type: boolean
+      required:
+        - id
+        - symbol
+        - direction
+        - timeframe
+        - bosCount
+        - price
+        - priceChangePct
+        - turnover24h
+        - lastBosAt
+        - createdAt
+        - alertSent
+    ScannerStatus:
+      type: object
+      properties:
+        running:
+          type: boolean
+        scanning:
+          type: boolean
+        lastScanAt:
+          type: ["string", "null"]
+          format: date-time
+        nextScanAt:
+          type: ["string", "null"]
+          format: date-time
+        lastError:
+          type: ["string", "null"]
+        latestSignalCount:
+          type: integer
+      required:
+        - running
+        - scanning
+        - lastScanAt
+        - nextScanAt
+        - lastError
+        - latestSignalCount
+    ScanResult:
+      type: object
+      properties:
+        scannedMarkets:
+          type: integer
+        candidates:
+          type: integer
+        newSignals:
+          type: integer
+        signals:
+          type: array
+          items:
+            $ref: "#/components/schemas/ScannerSignal"
+        completedAt:
+          type: string
+          format: date-time
+      required:
+        - scannedMarkets
+        - candidates
+        - newSignals
+        - signals
+        - completedAt
+    TelegramTestResult:
+      type: object
+      properties:
+        sent:
+          type: boolean
+        message:
+          type: string
+      required:
+        - sent
+        - message
 

@@ -1,0 +1,28 @@
+kind = "web"
+previewPath = "/"
+title = "Bybit SMC Scanner"
+description = "A live Bybit USDT perpetual market scanner that finds trending tokens with at least two confirmed breaks of structure and sends alert-only signals to Telegram."
+version = "1.0.0"
+id = "artifacts/bybit-smc-scanner"
+router = "path"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 22263
+
+[services.development]
+run = "pnpm --filter @workspace/bybit-smc-scanner run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/bybit-smc-scanner", "run", "build" ]
+serve = "static"
+publicDir = "artifacts/bybit-smc-scanner/dist/public"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "22263"
+BASE_PATH = "/"

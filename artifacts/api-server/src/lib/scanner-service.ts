@@ -1,4 +1,4 @@
-import { and, desc, eq } from "drizzle-orm";
+import { desc, eq } from "drizzle-orm";
 import { db, scannerSettingsTable, scannerSignalsTable } from "@workspace/db";
 import sharp from "sharp";
 import { logger } from "./logger";
@@ -20,6 +20,7 @@ type ScannerConfig = {
   lookbackBars: number;
   scanIntervalSeconds: number;
   enabled: boolean;
+  alertsEnabled: boolean;
   updatedAt: Date;
 };
 
@@ -99,6 +100,7 @@ export async function getScannerConfig() {
     lookbackBars: settings.lookbackBars,
     scanIntervalSeconds: settings.scanIntervalSeconds,
     enabled: settings.enabled,
+    alertsEnabled: settings.alertsEnabled,
     telegramConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN),
   };
 }
@@ -289,27 +291,25 @@ async function fetchCandidate(
   };
 }
 
-async function fetchTelegramUpdates(token: string) {
-  const response = await fetchJson<{
-    ok: boolean;
-    result?: { message?: { chat?: { id?: number | string } } }[];
-    description?: string;
-  }>(`https://api.telegram.org/bot${token}/getUpdates?limit=100&timeout=0`);
-  if (!response.ok) {
-    throw new Error(response.description || "Telegram could not return updates");
-  }
-  return response.result ?? [];
-}
-
-async function sendTelegramMessage(chatId: string, text: string) {
+export async function sendTelegramMessage(
+  chatId: string,
+  text: string,
+  replyMarkup?: unknown,
+) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (!token) throw new Error("Telegram bot token is not configured");
+  const body: Record<string, unknown> = {
+    chat_id: chatId,
+    text,
+    disable_web_page_preview: true,
+  };
+  if (replyMarkup) body.reply_markup = replyMarkup;
   const response = await fetch(
     `https://api.telegram.org/bot${token}/sendMessage`,
     {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }),
+      body: JSON.stringify(body),
       signal: AbortSignal.timeout(12_000),
     },
   );
@@ -322,36 +322,44 @@ async function sendTelegramMessage(chatId: string, text: string) {
   }
 }
 
+export async function connectTelegramChat(chatId: string) {
+  const settings = await ensureSettings();
+  if (settings.chatId && settings.chatId !== chatId) return false;
+  if (!settings.chatId) {
+    await db
+      .update(scannerSettingsTable)
+      .set({ chatId, alertsEnabled: true, updatedAt: new Date() })
+      .where(eq(scannerSettingsTable.id, 1));
+  }
+  return true;
+}
+
+export async function setAlertsEnabled(enabled: boolean) {
+  await ensureSettings();
+  await db
+    .update(scannerSettingsTable)
+    .set({ alertsEnabled: enabled, updatedAt: new Date() })
+    .where(eq(scannerSettingsTable.id, 1));
+  return getScannerConfig();
+}
+
 export async function testTelegram() {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (!token) {
     return { sent: false, message: "Add TELEGRAM_BOT_TOKEN in project Secrets first." };
   }
 
-  let settings = await ensureSettings();
+  const settings = await ensureSettings();
   if (!settings.chatId) {
-    const updates = await fetchTelegramUpdates(token);
-    const latestChatId = [...updates]
-      .reverse()
-      .map((update) => update.message?.chat?.id)
-      .find((id) => id !== undefined);
-    if (latestChatId === undefined) {
-      return {
-        sent: false,
-        message: "Open your bot in Telegram and send /start, then try the test again.",
-      };
-    }
-    const [updated] = await db
-      .update(scannerSettingsTable)
-      .set({ chatId: String(latestChatId), updatedAt: new Date() })
-      .where(eq(scannerSettingsTable.id, 1))
-      .returning();
-    settings = updated ?? settings;
+    return {
+      sent: false,
+      message: "Send /start to the Telegram bot to connect this chat first.",
+    };
   }
 
   await sendTelegramMessage(
-    settings.chatId!,
-    "Bybit SMC Scanner is connected. Alerts are enabled only when you start scanning.",
+    settings.chatId,
+    "Bybit SMC Scanner is connected. Use /help to control scanning, filters, and alert delivery here.",
   );
   return { sent: true, message: "Test message sent to your Telegram chat." };
 }
@@ -586,7 +594,7 @@ export async function runScan() {
       if (!inserted) continue;
 
       let saved = inserted;
-      if (config.chatId && process.env.TELEGRAM_BOT_TOKEN) {
+      if (config.chatId && config.alertsEnabled && process.env.TELEGRAM_BOT_TOKEN) {
         try {
           await sendTelegramChart(
             config.chatId,
@@ -686,16 +694,3 @@ export async function restoreScanner() {
   if (config.enabled) scheduleScanner(config.scanIntervalSeconds);
 }
 
-export async function validateChatId(chatId: string) {
-  const config = await ensureSettings();
-  return Boolean(config.chatId && config.chatId === chatId);
-}
-
-export async function getSignalById(id: number) {
-  const [signal] = await db
-    .select()
-    .from(scannerSignalsTable)
-    .where(and(eq(scannerSignalsTable.id, id)))
-    .limit(1);
-  return signal;
-}

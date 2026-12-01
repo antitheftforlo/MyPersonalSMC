@@ -1,6 +1,7 @@
 import app from "./app";
 import { logger } from "./lib/logger";
 import { restoreScanner } from "./lib/scanner-service";
+import { startTelegramBot } from "./lib/telegram-bot";
 
 const rawPort = process.env["PORT"];
 
@@ -19,6 +20,7 @@ if (Number.isNaN(port) || port <= 0) {
 void restoreScanner().catch((error: unknown) => {
   logger.error({ error: String(error) }, "Could not restore scanner state");
 });
+startTelegramBot();
 
 app.listen(port, (err) => {
   if (err) {

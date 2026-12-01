@@ -28,6 +28,7 @@ export const GetScannerConfigResponse = zod.object({
   "lookbackBars": zod.int(),
   "scanIntervalSeconds": zod.int(),
   "enabled": zod.boolean(),
+  "alertsEnabled": zod.boolean(),
   "telegramConfigured": zod.boolean()
 })
 
@@ -65,6 +66,7 @@ export const UpdateScannerConfigResponse = zod.object({
   "lookbackBars": zod.int(),
   "scanIntervalSeconds": zod.int(),
   "enabled": zod.boolean(),
+  "alertsEnabled": zod.boolean(),
   "telegramConfigured": zod.boolean()
 })
 

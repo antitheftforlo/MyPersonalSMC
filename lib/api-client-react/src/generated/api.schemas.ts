@@ -29,6 +29,7 @@ export interface ScannerConfig {
   lookbackBars: number;
   scanIntervalSeconds: number;
   enabled: boolean;
+  alertsEnabled: boolean;
   telegramConfigured: boolean;
 }
 

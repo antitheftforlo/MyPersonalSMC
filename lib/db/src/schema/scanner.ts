@@ -9,6 +9,7 @@ export const scannerSettingsTable = pgTable("scanner_settings", {
   lookbackBars: integer("lookback_bars").notNull().default(96),
   scanIntervalSeconds: integer("scan_interval_seconds").notNull().default(300),
   enabled: boolean("enabled").notNull().default(false),
+  alertsEnabled: boolean("alerts_enabled").notNull().default(true),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
 

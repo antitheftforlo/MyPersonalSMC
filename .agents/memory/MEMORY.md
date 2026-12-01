@@ -1,0 +1,1 @@
+- [Personal scanner scope](personal-scanner-scope.md) — this is for the user's personal use, not a service for other people.

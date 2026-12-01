@@ -2,6 +2,7 @@ import { desc, eq } from "drizzle-orm";
 import { db, scannerSettingsTable, scannerSignalsTable } from "@workspace/db";
 import sharp from "sharp";
 import { logger } from "./logger";
+import { analyzeMarketStructure } from "./market-structure";
 
 const BYBIT_BASE_URL = "https://api.bybit.com";
 const SCAN_LIMIT = 40;
@@ -32,7 +33,6 @@ type Candle = {
   close: number;
   volume: number;
 };
-type BosEvent = { direction: Direction; time: number };
 type BybitTicker = {
   symbol: string;
   lastPrice: string;
@@ -161,69 +161,6 @@ function decodeBybitResult<T>(value: unknown): T {
   return result.result;
 }
 
-function detectBreaks(candles: Candle[], lookbackBars: number): BosEvent[] {
-  const events: BosEvent[] = [];
-  const highs: { price: number; broken: boolean }[] = [];
-  const lows: { price: number; broken: boolean }[] = [];
-  const minimumTime = candles[Math.max(0, candles.length - lookbackBars)]?.start ?? 0;
-
-  for (let index = 0; index < candles.length; index += 1) {
-    const pivotIndex = index - SWING_RADIUS;
-    if (
-      pivotIndex >= SWING_RADIUS &&
-      pivotIndex + SWING_RADIUS < candles.length
-    ) {
-      const pivot = candles[pivotIndex];
-      const neighbors = candles.slice(
-        pivotIndex - SWING_RADIUS,
-        pivotIndex + SWING_RADIUS + 1,
-      );
-      const isHigh = neighbors.every((candle) => pivot.high >= candle.high);
-      const isLow = neighbors.every((candle) => pivot.low <= candle.low);
-      if (isHigh) highs.push({ price: pivot.high, broken: false });
-      if (isLow) lows.push({ price: pivot.low, broken: false });
-    }
-
-    if (index === 0) continue;
-    const previous = candles[index - 1];
-    const current = candles[index];
-    const bullishBreak = highs.some(
-      (level) =>
-        !level.broken &&
-        previous.close <= level.price &&
-        current.close > level.price,
-    );
-    const bearishBreak = lows.some(
-      (level) =>
-        !level.broken &&
-        previous.close >= level.price &&
-        current.close < level.price,
-    );
-
-    if (bullishBreak) {
-      for (const level of highs) {
-        if (!level.broken && previous.close <= level.price && current.close > level.price) {
-          level.broken = true;
-        }
-      }
-      if (current.start >= minimumTime) {
-        events.push({ direction: "bullish", time: current.start });
-      }
-    }
-    if (bearishBreak) {
-      for (const level of lows) {
-        if (!level.broken && previous.close >= level.price && current.close < level.price) {
-          level.broken = true;
-        }
-      }
-      if (current.start >= minimumTime) {
-        events.push({ direction: "bearish", time: current.start });
-      }
-    }
-  }
-  return events;
-}
-
 async function fetchCandidate(
   ticker: BybitTicker,
   config: ScannerConfig,
@@ -266,13 +203,21 @@ async function fetchCandidate(
   const changePct = Number(ticker.price24hPcnt) * 100;
   const turnover = Number(ticker.turnover24h);
   const price = Number(ticker.lastPrice);
-  const breaks = detectBreaks(candles, config.lookbackBars);
-  const bullish = breaks.filter((event) => event.direction === "bullish");
-  const bearish = breaks.filter((event) => event.direction === "bearish");
+  const structure = analyzeMarketStructure(candles, config.lookbackBars);
+  const bullish = structure.events.filter(
+    (event) => event.direction === "bullish",
+  );
+  const bearish = structure.events.filter(
+    (event) => event.direction === "bearish",
+  );
   const direction: Direction | null =
-    bullish.length >= 2 && changePct >= config.minPriceChangePct
+    structure.trend === "bullish" &&
+    bullish.length >= 2 &&
+    changePct >= config.minPriceChangePct
       ? "bullish"
-      : bearish.length >= 2 && changePct <= -config.minPriceChangePct
+      : structure.trend === "bearish" &&
+          bearish.length >= 2 &&
+          changePct <= -config.minPriceChangePct
         ? "bearish"
         : null;
   if (!direction) return null;

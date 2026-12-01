@@ -4,13 +4,13 @@ import sharp from "sharp";
 import { logger } from "./logger";
 import {
   bybitResponseTime,
+  fetchAllBybitPages,
   parseBybitKlines,
   type BybitCandle,
 } from "./bybit-market-data";
 import { analyzeMarketStructure } from "./market-structure";
 
 const BYBIT_BASE_URL = "https://api.bybit.com";
-const SCAN_LIMIT = 40;
 const WORKER_COUNT = 5;
 const SWING_RADIUS = 2;
 
@@ -192,6 +192,9 @@ async function fetchCandidate(
   const turnover = Number(ticker.turnover24h);
   const price = Number(ticker.lastPrice);
   const structure = analyzeMarketStructure(closedCandles, config.lookbackBars);
+  const meetsMarketFilters =
+    turnover >= config.minTurnover24h &&
+    Math.abs(changePct) >= config.minPriceChangePct;
   const bullish = structure.events.filter(
     (event) => event.direction === "bullish",
   );
@@ -199,11 +202,13 @@ async function fetchCandidate(
     (event) => event.direction === "bearish",
   );
   const direction: Direction | null =
+    meetsMarketFilters &&
     structure.trend === "bullish" &&
     bullish.length >= 2 &&
     changePct >= config.minPriceChangePct
       ? "bullish"
-      : structure.trend === "bearish" &&
+      : meetsMarketFilters &&
+          structure.trend === "bearish" &&
           bearish.length >= 2 &&
           changePct <= -config.minPriceChangePct
         ? "bearish"
@@ -550,20 +555,32 @@ export async function runScan() {
     const tickerUrl = `${BYBIT_BASE_URL}/v5/market/tickers?category=linear`;
     const tickerPayload = await fetchJson<unknown>(tickerUrl);
     const tickerResult = decodeBybitResult<{ list?: BybitTicker[] }>(tickerPayload);
-    const instrumentUrl = new URL(`${BYBIT_BASE_URL}/v5/market/instruments-info`);
-    instrumentUrl.searchParams.set("category", "linear");
-    instrumentUrl.searchParams.set("limit", "1000");
-    const instrumentPayload = await fetchJson<unknown>(instrumentUrl.toString());
-    const instrumentResult = decodeBybitResult<{
-      list?: {
-        symbol: string;
-        contractType: string;
-        quoteCoin: string;
-        status: string;
-      }[];
-    }>(instrumentPayload);
+    const instruments = await fetchAllBybitPages(async (cursor) => {
+      const instrumentUrl = new URL(
+        `${BYBIT_BASE_URL}/v5/market/instruments-info`,
+      );
+      instrumentUrl.searchParams.set("category", "linear");
+      instrumentUrl.searchParams.set("limit", "1000");
+      if (cursor) instrumentUrl.searchParams.set("cursor", cursor);
+      const instrumentPayload = await fetchJson<unknown>(
+        instrumentUrl.toString(),
+      );
+      const instrumentResult = decodeBybitResult<{
+        list?: {
+          symbol: string;
+          contractType: string;
+          quoteCoin: string;
+          status: string;
+        }[];
+        nextPageCursor?: string;
+      }>(instrumentPayload);
+      return {
+        list: instrumentResult.list,
+        nextPageCursor: instrumentResult.nextPageCursor,
+      };
+    });
     const perpetualSymbols = new Set(
-      (instrumentResult.list ?? [])
+      instruments
         .filter(
           (instrument) =>
             instrument.contractType === "LinearPerpetual" &&
@@ -582,16 +599,13 @@ export async function runScan() {
         ({ ticker, turnover, change }) =>
           perpetualSymbols.has(ticker.symbol) &&
           Number.isFinite(turnover) &&
-          Number.isFinite(change) &&
-          turnover >= config.minTurnover24h &&
-          Math.abs(change) >= config.minPriceChangePct,
+          Number.isFinite(change),
       )
       .sort(
         (a, b) =>
           Math.abs(b.change) * Math.log10(Math.max(10, b.turnover)) -
           Math.abs(a.change) * Math.log10(Math.max(10, a.turnover)),
       )
-      .slice(0, SCAN_LIMIT)
       .map(({ ticker }) => ticker);
 
     const queue = [...tickers];

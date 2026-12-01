@@ -225,7 +225,7 @@ async function executeScan(chatId: string) {
       chatId,
       [
         "Scan complete",
-        `Perpetual markets checked: ${result.scannedMarkets}`,
+        `Active USDT perpetual pairs analyzed: ${result.scannedMarkets}`,
         `Markets meeting trend filters: ${result.candidates}`,
         `New 2+ BOS signals: ${result.newSignals}`,
         `Completed: ${formatTime(result.completedAt)}`,

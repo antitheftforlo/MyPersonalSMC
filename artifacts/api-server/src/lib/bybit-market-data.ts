@@ -7,6 +7,31 @@ export type BybitCandle = {
   volume: number;
 };
 
+export type BybitPage<T> = {
+  list?: T[];
+  nextPageCursor?: string;
+};
+
+export async function fetchAllBybitPages<T>(
+  fetchPage: (cursor?: string) => Promise<BybitPage<T>>,
+): Promise<T[]> {
+  const items: T[] = [];
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+
+  while (true) {
+    const page = await fetchPage(cursor);
+    items.push(...(page.list ?? []));
+    const nextCursor = page.nextPageCursor?.trim();
+    if (!nextCursor) return items;
+    if (nextCursor === cursor || seenCursors.has(nextCursor)) {
+      throw new Error("Bybit repeated an instruments pagination cursor");
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+}
+
 export function bybitResponseTime(payload: unknown): number {
   if (!payload || typeof payload !== "object") {
     throw new Error("Bybit returned an invalid response");

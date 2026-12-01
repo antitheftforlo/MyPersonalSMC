@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   bybitResponseTime,
+  fetchAllBybitPages,
   parseBybitKlines,
 } from "./bybit-market-data.ts";
 
@@ -30,5 +31,32 @@ test("requires Bybit's server timestamp for candle-close decisions", () => {
   assert.throws(
     () => bybitResponseTime({ result: {} }),
     /missing a valid server timestamp/,
+  );
+});
+
+test("follows every Bybit pagination cursor and combines all pages", async () => {
+  const requestedCursors = [];
+  const pages = {
+    first: { list: ["A", "B"], nextPageCursor: "second" },
+    second: { list: ["C"], nextPageCursor: "third" },
+    third: { list: ["D"] },
+  };
+
+  const items = await fetchAllBybitPages(async (cursor) => {
+    requestedCursors.push(cursor ?? "first");
+    return pages[cursor ?? "first"];
+  });
+
+  assert.deepEqual(items, ["A", "B", "C", "D"]);
+  assert.deepEqual(requestedCursors, ["first", "second", "third"]);
+});
+
+test("fails explicitly if Bybit repeats an instruments cursor", async () => {
+  await assert.rejects(
+    fetchAllBybitPages(async () => ({
+      list: [],
+      nextPageCursor: "repeated",
+    })),
+    /repeated an instruments pagination cursor/,
   );
 });
